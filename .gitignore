@@ -1,0 +1,19 @@
+# 打包產物：內含 arm64 + x86_64 兩套 Python runtime（約 900 MB），不適合進版控。
+# 需要的話用 scripts/build_app.py 重新產生。
+dist/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# macOS
+.DS_Store
+
+# 本機機密與憑證（真正的金鑰在 macOS Keychain，不在檔案裡）
+*.pem
+*.key
+.env
+.state/
