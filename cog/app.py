@@ -678,6 +678,7 @@ class ProfilesPage(Page):
         self._reload_list()
         self.tree.selection_set(profile.id)
         self.lbl_hint.configure(text=f"已儲存「{profile.display_name}」。", foreground=COLORS["ok"])
+        self._apply_to_running_gateway()
 
     def _delete(self) -> None:
         if self.current is None:
@@ -702,6 +703,25 @@ class ProfilesPage(Page):
         self._reload_list()
         self.lbl_hint.configure(text=f"「{self.current.display_name}」已設為使用中的預設服務。",
                                 foreground=COLORS["ok"])
+        self._apply_to_running_gateway()
+
+    def _apply_to_running_gateway(self) -> None:
+        """設定改了就讓執行中的 Gateway 立刻套用。
+
+        沒有這一段，使用者改了模型或 Base URL，Gateway 還是照舊的上游在跑，
+        症狀是「設定改了卻沒反應」：上游收到舊的模型名，直接回 400。
+        """
+        if not self.app.service.is_running():
+            return
+        self.controller.submit(self.app.service.apply_upstream_change,
+                               self._on_gateway_applied, self._on_gateway_error)
+
+    def _on_gateway_applied(self, res) -> None:
+        ok, message = res
+        self.lbl_hint.configure(text=message, foreground=COLORS["ok"] if ok else COLORS["error"])
+
+    def _on_gateway_error(self, exc: Exception) -> None:
+        self.lbl_hint.configure(text=f"Gateway 重新啟動失敗：{exc}", foreground=COLORS["error"])
 
     def _toggle_key(self) -> None:
         self.entry_key.configure(show="" if self.entry_key.cget("show") else "•")

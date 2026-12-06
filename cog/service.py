@@ -294,6 +294,25 @@ class GatewayService:
         time.sleep(0.2)
         return self.start()
 
+    def apply_upstream_change(self) -> Tuple[bool, str]:
+        """設定變更後，讓執行中的 Gateway 立刻套用新的上游設定。
+
+        少了這一段，使用者改了「模型 ID／Base URL／逾時」之後，
+        執行中的 Gateway 還是照舊的上游在跑，症狀是「設定改了沒反應」；
+        模型對不上時上游會直接回 400（unknown model），而且很難看出原因。
+        """
+        if self._server is None or not self._server.running:
+            return True, "Gateway 沒有在執行中；新的設定會在下次啟動時套用。"
+        profile = self.active_profile()
+        if profile is None or not profile.base_url:
+            return False, "Gateway 未重新啟動：使用中的設定缺少 Base URL。"
+        if not self.api_key_for(profile):
+            return False, "Gateway 未重新啟動：使用中的設定尚未儲存 API Key。"
+        ok, message = self.restart()
+        if ok:
+            message += "（已套用最新的 API 設定）"
+        return ok, message
+
     def runtime_info(self) -> GatewayRuntimeInfo:
         if self._server is None:
             return GatewayRuntimeInfo(running=False)

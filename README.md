@@ -107,7 +107,66 @@ App 會先顯示預覽（來源機器、幾組設定、會做哪些事），確�
 
 ---
 
-## 五、從程式碼自行打包
+## 五、上游相容性修正與錯誤診斷
+
+第三方 Anthropic 相容端點（MiniMax 為例）比 Anthropic 本體嚴格，
+外plug送來的請求有時會被整包拒絕（HTTP 400）。Gateway 的處理原則是
+**先照原樣送出，只有上游明確抱怨時才做對應的修正並重試一次**，
+因此上游本來就接受的請求完全不會被更動，也沒有「默默改掉對話內容」的風險。
+
+### 5.1 會被上游拒絕的三種結構（皆實測確認）
+
+| 請求內容 | 上游回應 | Gateway 的處理 |
+| --- | --- | --- |
+| `thinking.type="disabled"` | 400 requires adaptive thinking | 移除 thinking 欄位後重試 |
+| 工具缺 `input_schema` | 400 function parameters is empty | 補上最小 input_schema 後重試 |
+| `tool_use` / `tool_result` 配對斷掉 | 400 tool call result does not follow tool call | 無法配對的區塊轉成文字後重試 |
+
+MiniMax 的所有模型（含 MiniMax-M4、MiniMax-M3.1-Flash）都強制 adaptive thinking，
+所以「關閉思考」一定會被拒絕；Office 外plug預設就是送「關閉思考」——
+這是最常見的一種 400。
+
+修正不刪任何內容（無法配對的區塊轉成文字，資訊留在對話裡），
+而且每一處調整都會寫進「診斷與日誌」，不做靜默修改。
+
+副作用：移除 thinking 之後，上游會照樣回傳 thinking 區塊，
+Office 外plug可能會把思考內容顯示出來。這是上游的限制，沒有兩全的作法。
+
+### 5.2 錯誤訊息現在看得到真正原因
+
+以前外plug只會顯示「請求內容不被上游接受」，使用者無從判斷該改哪裡。現在：
+
+- 外plug的錯誤視窗會帶到上游原文，例如：
+  `上游回應 400：請求內容不被上游接受（invalid params, model "MiniMax-M4" requires adaptive thinking...）`
+- 「診斷與日誌」頁會記錄上游回應原文、實際使用的模型、每筆耗時（duration_ms），
+  以及為了相容性做過的修正。
+
+### 5.3 改了設定會立刻套用
+
+在「API 設定」存檔、或切換使用中的設定之後，執行中的 Gateway 會自動重新啟動並套用
+新的 Base URL／模型／逾時。少了這一段，設定改了 Gateway 還是照舊的上游在跑，
+症狀是「改了模型卻沒反應」——上游收到舊的模型名而回 400，而且很難看出來。
+
+---
+
+## 六、遇到問題時怎麼查
+
+1. **先看「診斷與日誌」頁**：每筆請求都有狀態、耗時（duration_ms）、
+   實際使用的模型、上游回應原文。400 的真正原因就在那裡。
+2. 外plug顯示「請求內容不被上游接受」時，看日誌的錯誤欄位：
+   - 帶到 `requires adaptive thinking`：外plug送「關閉思考」，被上游拒絕。
+     Gateway 會自動移除 thinking 後重試；若仍失敗，看有沒有其他錯誤。
+   - 帶到 `function parameters is empty` 或 `tool call result does not follow tool call`：
+     工具呼叫結構的問題，Gateway 也會自動修好並重試。
+   - 帶到 `unknown model`：模型名不對，請用「測試連線」看上游實際支援的模型名。
+3. **改了模型卻沒反應**：看日誌的「模型 X → Y」是不是你設的那個；
+   若不是，App 沒啟動或設定沒存檔。
+4. **連線問題（Connection error）**：HTTPS 憑證是否已安裝信任、
+   監聽模式是否為「區域網路」、Gateway 是否仍在執行。
+
+---
+
+## 七、從程式碼自行打包
 
 ```sh
 # 只打包本機架構
@@ -128,10 +187,10 @@ sh scripts/install_app.sh
 
 ---
 
-## 六、執行測試
+## 八、執行測試
 
 ```sh
-python3 -m unittest discover -s tests          # 全部 132 項
+python3 -m unittest discover -s tests          # 全部 201 項
 python3 -m unittest tests.test_acceptance -v   # 只跑驗收測試
 ```
 
@@ -141,13 +200,17 @@ python3 -m unittest tests.test_acceptance -v   # 只跑驗收測試
 有效／無效 API Key、錯誤 Base URL、模型不存在、逾時、斷線、速率限制，
 以及 App 退出後的清理（不殘留背景程序、連接埠確實釋放）。
 
+另外涵蓋上游相容性修正：只有上游明確抱怨時才修補並重試一次、
+上游接受時請求完全不被更動、每次修正都寫進日誌，以及上游錯誤原文
+是否確實出現在外plug可見的訊息與日誌紀錄中。
+
 驗收測試會在 `127.0.0.1` 上真的起一個 HTTP 伺服器當上游，
 用真實的 TCP 連線送出請求，因此連線逾時、對方拒絕連線、
 中途斷線等情境都是真的發生，不是模擬回傳值。
 
 ---
 
-## 七、安全設計
+## 九、安全設計
 
 - **API Key 只存 macOS Keychain**，設定檔裡只留 `key_account` 引用名稱。
 - **設定匯出不含金鑰**（已由測試驗證）。
@@ -164,7 +227,7 @@ python3 -m unittest tests.test_acceptance -v   # 只跑驗收測試
 
 ---
 
-## 八、已知限制
+## 十、已知限制
 
 - 僅支援 macOS 11 以上。
 - OpenAI 相容上游的轉換器只支援純文字；影像、thinking 區塊、tool_use

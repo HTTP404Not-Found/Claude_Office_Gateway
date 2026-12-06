@@ -26,6 +26,7 @@ from .converter import (
     openai_response_to_anthropic,
     openai_stream_to_anthropic,
 )
+from .compat import detect_repair_kind, repair_anthropic_payload
 from .diagnostics import LogEntry, LogStore, redact_headers
 from .hints import short_status_hint
 from .mapping import exposed_model_ids, resolve_model
@@ -96,6 +97,18 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
 
     def _record(self, entry: LogEntry) -> None:
         self.log_store.add(entry)
+
+    def _request_note(self, requested_model: str, target: str,
+                      repairs: Optional[List[str]] = None) -> str:
+        """日誌註記：實際用到的模型 + 為了相容性做過的修正。
+
+        「改了模型但 Gateway 還在用舊模型」這種問題，只有把映射結果寫下來
+        才查得到，所以這行是診斷 400 的第一條線索。
+        """
+        note = f"模型 {requested_model} → {target}"
+        if repairs:
+            note += "；已修正：" + "；".join(repairs[:5])
+        return note
 
     def _cors_headers(self) -> Dict[str, str]:
         """組出 CORS 回應標頭。
@@ -332,6 +345,7 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
         upstream_path = "/v1/messages" if api_format == API_FORMAT_ANTHROPIC else "/v1/chat/completions"
         request_headers = self._build_upstream_headers(wants_stream)
 
+        repairs: List[str] = []
         if api_format == API_FORMAT_OPENAI:
             try:
                 openai_payload = anthropic_request_to_openai(payload)
@@ -357,6 +371,31 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                                   upstream=upstream.base_url, error=exc.message))
             return
 
+        # MiniMax 等上游比 Anthropic 本體嚴格：工具缺 input_schema、
+        # tool_use / tool_result 配對斷掉，會被整包拒絕（400 invalid params）。
+        # 策略是「先照原樣送，只有上游明確抱怨才修一次並重試」，
+        # 因此上游本來就接受的請求完全不會被更動。
+        if api_format == API_FORMAT_ANTHROPIC:
+            working = payload
+            for _ in range(2):
+                if response.status != 400:
+                    break
+                kind = detect_repair_kind(response.body.decode("utf-8", errors="replace"))
+                if not kind:
+                    break
+                repaired, notes = repair_anthropic_payload(working, kinds=(kind,))
+                if not notes:
+                    break
+                retry_body = json.dumps(repaired, ensure_ascii=False).encode("utf-8")
+                try:
+                    retry = upstream.open("POST", upstream_path, retry_body, request_headers)
+                except UpstreamError:
+                    break
+                working = repaired
+                body = retry_body
+                response = retry
+                repairs = repairs + notes + ["第一次上游回 400，已依上游訊息修正後重試"]
+
         if response.status >= 400:
             detail = response.body.decode("utf-8", errors="replace")
             # 附上一句話摘要：Office 外掛只會顯示 message，
@@ -366,18 +405,21 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                 "type": "upstream_error",
                 "message": f"上游回應 {response.status}：{summary}",
                 "detail": detail[:2000]}})
+            # 上游的原始回應一定要留下來：只有狀態碼時，400 看不出真正原因。
             self._record(LogEntry(method="POST", path=path, status=response.status,
                                   duration_ms=int((time.time() - started) * 1000),
                                   client_ip=self._client_ip(),
                                   upstream=upstream.base_url,
+                                  request_bytes=len(body),
                                   response_bytes=len(response.body),
-                                  error=f"上游 {response.status}"))
+                                  error=f"上游 {response.status}：{detail[:300]}",
+                                  note=self._request_note(requested_model, resolution.target, repairs)))
             return
 
         if response.is_stream:
-            self._stream_response(response, path, started, requested_model, resolution)
+            self._stream_response(response, path, started, requested_model, resolution, repairs)
         else:
-            self._buffered_response(response, path, started, requested_model, resolution)
+            self._buffered_response(response, path, started, requested_model, resolution, repairs)
 
     def _build_upstream_headers(self, wants_stream: bool = False) -> Dict[str, str]:
         headers: Dict[str, str] = {}
@@ -410,7 +452,8 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
         return headers
 
     def _buffered_response(self, response, path: str, started: float,
-                           requested_model: str, resolution) -> None:
+                           requested_model: str, resolution,
+                           repairs: Optional[List[str]] = None) -> None:
         body = response.body
         content_type = response.header("content-type", "application/json")
         if self.options.api_format == API_FORMAT_OPENAI:
@@ -439,10 +482,11 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                               client_ip=self._client_ip(),
                               upstream=self.options.upstream.base_url if self.options.upstream else "",
                               request_bytes=0, response_bytes=len(body),
-                              note=f"模型 {requested_model} → {resolution.target}"))
+                              note=self._request_note(requested_model, resolution.target, repairs)))
 
     def _stream_response(self, response, path: str, started: float,
-                         requested_model: str, resolution) -> None:
+                         requested_model: str, resolution,
+                         repairs: Optional[List[str]] = None) -> None:
         self.send_response(response.status)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache, no-store")
@@ -472,7 +516,7 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                               client_ip=self._client_ip(),
                               upstream=self.options.upstream.base_url if self.options.upstream else "",
                               response_bytes=total, streaming=True,
-                              note=f"模型 {requested_model} → {resolution.target}"))
+                              note=self._request_note(requested_model, resolution.target, repairs)))
 
     def _write_chunk(self, data: bytes) -> None:
         self.wfile.write(b"%X\r\n" % len(data))

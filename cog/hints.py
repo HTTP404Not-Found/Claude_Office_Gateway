@@ -8,6 +8,8 @@
 """
 from __future__ import annotations
 
+import json
+import re
 from typing import Dict
 
 # 給 Office 外掛看的短句（外掛的錯誤視窗只放得下一句話）
@@ -27,13 +29,63 @@ def body_mentions(body: str, *keywords: str) -> bool:
     return any(keyword in text for keyword in keywords)
 
 
+def upstream_error_detail(body: str, limit: int = 120) -> str:
+    """從上游回應中抽出「真正的原因」。
+
+    MiniMax 等上游會把原因寫在 error.message（例如
+    「invalid params, tool call result does not follow tool call (2013)」），
+    只看狀態碼只會得到「請求內容不被上游接受」這種毫無頭緒的句子。
+    """
+    text = (body or "").strip()
+    if not text:
+        return ""
+    message = ""
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        data = None
+    if isinstance(data, dict):
+        error = data.get("error")
+        if isinstance(error, dict):
+            message = str(error.get("message") or error.get("type") or "")
+        elif isinstance(error, str):
+            message = error
+        if not message:
+            message = str(data.get("message") or "")
+        if not message:
+            base_resp = data.get("base_resp")
+            if isinstance(base_resp, dict):
+                message = str(base_resp.get("status_msg") or "")
+    if not message:
+        message = text
+    message = re.sub(r"\s+", " ", message).strip()
+    if len(message) > limit:
+        message = message[:limit].rstrip() + "…"
+    return message
+
+
+def _already_covered(base: str, detail: str) -> bool:
+    """摘要本身已經講到同一件事時，就不再重複附上上游原文。"""
+    head = re.split(r"[(,]", detail, 1)[0].strip().lower()
+    return bool(head) and head in base.lower()
+
+
 def short_status_hint(status: int, body: str = "") -> str:
-    """一句話的錯誤摘要（給 Office 外掛的錯誤視窗）。"""
+    """一句話的錯誤摘要（給 Office 外掛的錯誤視窗）。
+
+    會把上游回應中的真正原因附在後面：外掛的錯誤視窗只放得下一句話，
+    使用者要靠它才知道是「工具呼叫格式不對」還是「餘額不足」。
+    """
     if status in SHORT_HINTS:
-        return SHORT_HINTS[status]
-    if status >= 500:
-        return "上游伺服器錯誤"
-    return "上游拒絕了這次請求"
+        base = SHORT_HINTS[status]
+    elif status >= 500:
+        base = "上游伺服器錯誤"
+    else:
+        base = "上游拒絕了這次請求"
+    detail = upstream_error_detail(body)
+    if detail and not _already_covered(base, detail):
+        base = f"{base}（{detail}）"
+    return base
 
 
 def upstream_status_hint(status: int, body: str = "", region_hint: bool = True) -> str:

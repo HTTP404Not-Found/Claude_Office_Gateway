@@ -57,6 +57,32 @@ class FakeUpstream:
         pass
 
 
+class ScriptedUpstream(FakeUpstream):
+    """依序回傳不同回應的上游。
+
+    用途：驗證「上游回 400 → Gateway 依上游訊息修正 → 重試一次」這條路徑。
+    """
+
+    def __init__(self, responses: List[Tuple[int, bytes]]) -> None:
+        super().__init__()
+        self._responses = list(responses)
+
+    def open(self, method: str, path: str, body: bytes = b"",
+             headers: Optional[Dict[str, str]] = None) -> UpstreamResponse:
+        self.requests.append({
+            "method": method,
+            "path": path,
+            "body": body,
+            "headers": dict(headers or {}),
+        })
+        index = min(len(self.requests) - 1, len(self._responses) - 1)
+        status, payload = self._responses[index]
+        response = UpstreamResponse(status=status, reason="",
+                                    headers=[("content-type", "application/json")], raw=None)
+        response.body = payload
+        return response
+
+
 class TempHomeTestCase(unittest.TestCase):
     """把 App 的資料目錄指到暫存位置，避免污染真實設定。"""
 

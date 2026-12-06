@@ -7,7 +7,7 @@ import unittest
 from cog.gateway import GatewayError, GatewayOptions, GatewayServer
 from cog.models import API_FORMAT_OPENAI
 
-from tests.helpers import FakeUpstream, http_request
+from tests.helpers import FakeUpstream, ScriptedUpstream, http_request, json_body
 
 ORIGIN = "https://pivot.claude.ai"
 TOKEN = "test-token-123"
@@ -343,6 +343,120 @@ class TestOpenAIConversion(GatewayTestCase):
                              "messages": [{"role": "user", "content": "你好"}]}).encode(),
             headers={**self.auth_headers(), "Content-Type": "application/json"})
         self.assertEqual("message", json.loads(raw.decode())["type"])
+
+
+class TestUpstreamErrorDetails(GatewayTestCase):
+    """上游 400 的真正原因一定要看得到。
+
+    Office 外plug的錯誤視窗只顯示 message，所以 message 裡必須帶到上游的原文；
+    日誌也要留一份，才查得到「到底是哪一段內容被上游拒絕」。
+    """
+
+    def setUp(self) -> None:
+        self.upstream = FakeUpstream(
+            status=400,
+            body=b'{"type":"error","error":{"type":"invalid_request_error",'
+                 b'"message":"invalid params, tool call result does not follow tool call (2013)"}}')
+        self.server = self.make_server()
+        self.port = self.server.info().port
+
+    def _post(self, payload: dict):
+        return http_request(self.port, "POST", "/v1/messages",
+                            body=json.dumps(payload, ensure_ascii=False),
+                            headers={**self.auth_headers(), "Content-Type": "application/json"})
+
+    def test_message_contains_upstream_reason(self) -> None:
+        status, _, body = self._post({"model": "claude-opus-4-7", "max_tokens": 16,
+                                       "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(400, status)
+        message = json_body(body)["error"]["message"]
+        self.assertIn("tool call result does not follow tool call", message)
+
+    def test_log_entry_keeps_upstream_body_and_model_mapping(self) -> None:
+        self._post({"model": "claude-opus-4-7", "max_tokens": 16,
+                    "messages": [{"role": "user", "content": "hi"}]})
+        entries = self.server.log_store.all()
+        self.assertTrue(entries)
+        entry = entries[-1]
+        self.assertEqual(400, entry.status)
+        self.assertIn("tool call result does not follow tool call", entry.error)
+        self.assertIn("claude-opus-4-7", entry.note)
+
+
+class TestUpstreamFormatRepair(GatewayTestCase):
+    """上游抱怨請求格式時修一次並重試；上游接受時請求完全不被更動。"""
+
+    def _start(self, upstream) -> None:
+        self.upstream = upstream
+        self.server = self.make_server()
+        self.port = self.server.info().port
+
+    def _post(self, payload: dict):
+        return http_request(self.port, "POST", "/v1/messages",
+                            body=json.dumps(payload, ensure_ascii=False),
+                            headers={**self.auth_headers(), "Content-Type": "application/json"})
+
+    def test_repairs_and_retries_when_upstream_complains(self) -> None:
+        self._start(ScriptedUpstream([
+            (400, b'{"type":"error","error":{"type":"invalid_request_error",'
+                 b'"message":"invalid params, function parameters is empty (2013)"}}'),
+            (200, b'{"ok":true}'),
+        ]))
+        status, _, _ = self._post({
+            "model": "claude-opus-4-7", "max_tokens": 16,
+            "tools": [{"type": "text_editor_20250124", "name": "editor"}],
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+        self.assertEqual(200, status)
+        self.assertEqual(2, len(self.upstream.requests))
+        first = json.loads(self.upstream.requests[0]["body"].decode())
+        second = json.loads(self.upstream.requests[1]["body"].decode())
+        self.assertNotIn("input_schema", first["tools"][0])
+        self.assertEqual({"type": "object", "properties": {}}, second["tools"][0]["input_schema"])
+
+    def test_accepted_request_is_sent_only_once(self) -> None:
+        """上游接受時不可以有第二次請求，也不可以動到 payload。"""
+        self._start(ScriptedUpstream([(200, b'{"ok":true}')]))
+        payload = {"model": "claude-opus-4-7", "max_tokens": 16,
+                   "tools": [{"type": "text_editor_20250124", "name": "editor"}],
+                   "messages": [{"role": "user", "content": "hi"}]}
+        status, _, _ = self._post(payload)
+        self.assertEqual(200, status)
+        self.assertEqual(1, len(self.upstream.requests))
+        sent = json.loads(self.upstream.requests[0]["body"].decode())
+        self.assertNotIn("input_schema", sent["tools"][0])
+
+    def test_thinking_disabled_is_repaired_and_retried(self) -> None:
+        """MiniMax 強制 adaptive thinking：外plug送 thinking.type=disabled 會被拒。"""
+        self._start(ScriptedUpstream([
+            (400, b'{"error":{"message":"invalid params, model \"MiniMax-M4\" requires '
+                 b'adaptive thinking; thinking.type=\"disabled\" (including '
+                 b'reasoning.effort=none...)"}}'),
+            (200, b'{"ok":true}'),
+        ]))
+        status, _, _ = self._post({
+            "model": "claude-opus-4-7", "max_tokens": 16,
+            "thinking": {"type": "disabled"},
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+        self.assertEqual(200, status)
+        self.assertEqual(2, len(self.upstream.requests))
+        first = json.loads(self.upstream.requests[0]["body"].decode())
+        second = json.loads(self.upstream.requests[1]["body"].decode())
+        self.assertEqual({"type": "disabled"}, first["thinking"])
+        self.assertNotIn("thinking", second)
+
+    def test_repair_is_recorded_in_the_log(self) -> None:
+        self._start(ScriptedUpstream([
+            (400, b'{"error":{"message":"invalid params, function parameters is empty (2013)"}}'),
+            (200, b'{"ok":true}'),
+        ]))
+        self._post({"model": "claude-opus-4-7", "max_tokens": 16,
+                    "tools": [{"type": "text_editor_20250124", "name": "editor"}],
+                    "messages": [{"role": "user", "content": "hi"}]})
+        entry = self.server.log_store.all()[-1]
+        self.assertIn("已修正", entry.note)
+        self.assertIn("claude-opus-4-7", entry.note)
 
 
 class TestLifecycle(unittest.TestCase):
