@@ -252,8 +252,9 @@ The acceptance tests start a **real** HTTP server on `127.0.0.1` as the upstream
 and talk to it over real TCP, so timeouts, refused connections and mid-stream
 disconnects actually happen — they are not simulated return values.
 
-> The five `test_keychain` tests need an unlockable login keychain, so they fail
-> with `OSStatus 100001` in non-interactive environments. The remaining 196 pass.
+> The `test_keychain` tests need an unlockable login keychain. In a
+> non-interactive session they report `OSStatus 100001`
+> (`errSecInteractionNotAllowed`); in a normal desktop session they pass.
 
 ---
 
@@ -305,5 +306,6 @@ tests/      201 unit and acceptance tests
 main.py     Entry point for running from source
 ```
 
-Source of truth: the original repository lives at
-[`code.hwyuan.uk/yhw0213/Claude_Office_Gateway`](https://code.hwyuan.uk/yhw0213/Claude_Office_Gateway).
+This GitHub repository is the **public copy**. The upstream original lives on a
+private Gitea instance (`code.hwyuan.uk`, owner `yhw0213`) and is not reachable
+without authentication — anonymous requests to it return 404.
